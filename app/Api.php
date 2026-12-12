@@ -1020,12 +1020,98 @@ function story_body_from_html(string $html): array
     return array_slice($chunks ?: [$text], 0, 200);
 }
 
+function validate_calculator_formula(string $formula): void
+{
+    preg_match_all('/[a-zA-Z_][a-zA-Z0-9_]*|(?:\d+(?:\.\d*)?|\.\d+)|[()+*\/-]|\S/', $formula, $matches);
+    $tokens = $matches[0];
+    $index = 0;
+    $expression = null;
+    $atom = function () use (&$atom, &$expression, &$index, $tokens): void {
+        $token = $tokens[$index++] ?? '';
+        if ($token === '+' || $token === '-') { $atom(); return; }
+        if ($token === '(') {
+            $expression();
+            if (($tokens[$index++] ?? '') !== ')') throw new RuntimeException('Unbalanced calculator formula.');
+            return;
+        }
+        if (!preg_match('/^(?:[a-zA-Z_][a-zA-Z0-9_]*|\d+(?:\.\d*)?|\.\d+)$/D', $token)) throw new RuntimeException('Invalid calculator formula.');
+    };
+    $product = function () use ($atom, &$index, $tokens): void {
+        $atom();
+        while (in_array($tokens[$index] ?? '', ['*', '/'], true)) { $index++; $atom(); }
+    };
+    $expression = function () use ($product, &$index, $tokens): void {
+        $product();
+        while (in_array($tokens[$index] ?? '', ['+', '-'], true)) { $index++; $product(); }
+    };
+    $expression();
+    if ($index !== count($tokens)) throw new RuntimeException('Invalid calculator formula.');
+}
+
+/** Declarative arithmetic only: article content never executes author-supplied code. */
+function normalize_calculator_block(array $block, string $type): array
+{
+    if (!is_array($block['inputs'] ?? null) || !is_array($block['outputs'] ?? null)) throw new RuntimeException('Calculator inputs and outputs must be arrays.');
+    $inputs = [];
+    foreach (array_slice($block['inputs'] ?? [], 0, 20) as $input) {
+        if (!is_array($input)) throw new RuntimeException('Calculator inputs must be objects.');
+        $key = (string) ($input['key'] ?? '');
+        if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/D', $key) || isset($inputs[$key])) throw new RuntimeException('Calculator inputs require unique alphanumeric keys.');
+        $min = (float) ($input['min'] ?? 0);
+        $max = (float) ($input['max'] ?? 1000000000);
+        $step = (float) ($input['step'] ?? 1);
+        if (!is_finite($min) || !is_finite($max) || $min > $max || !is_finite($step) || $step <= 0) throw new RuntimeException('Invalid calculator input range.');
+        if (!is_finite((float) ($input['default'] ?? $min))) throw new RuntimeException('Calculator defaults must be finite.');
+        $inputs[$key] = ['key' => $key, 'label' => substr((string) ($input['label'] ?? $key), 0, 160), 'min' => $min, 'max' => $max, 'step' => $step, 'default' => max($min, min($max, (float) ($input['default'] ?? $min)))];
+    }
+    $outputs = [];
+    foreach (array_slice($block['outputs'] ?? [], 0, 20) as $output) {
+        if (!is_array($output)) throw new RuntimeException('Calculator outputs must be objects.');
+        $formula = trim((string) ($output['formula'] ?? ''));
+        if ($formula === '' || strlen($formula) > 500 || preg_match('/[^a-zA-Z0-9_+*\/().\s-]/', $formula)) throw new RuntimeException('Use arithmetic formulas with input keys, numbers, parentheses and + - * /.');
+        preg_match_all('/[a-zA-Z_][a-zA-Z0-9_]*/', $formula, $names);
+        foreach ($names[0] as $name) if (!isset($inputs[$name])) throw new RuntimeException('Unknown calculator input: ' . $name);
+        validate_calculator_formula($formula);
+        $outputs[] = ['label' => substr((string) ($output['label'] ?? 'Result'), 0, 160), 'formula' => $formula, 'prefix' => substr((string) ($output['prefix'] ?? ''), 0, 20), 'suffix' => substr((string) ($output['suffix'] ?? ''), 0, 20), 'decimals' => max(0, min(6, (int) ($output['decimals'] ?? 2)))];
+    }
+    if (!$inputs || !$outputs) throw new RuntimeException('Calculators and dashboards require inputs and outputs.');
+    return ['id' => substr((string) ($block['id'] ?? $type . '-' . uuid_value()), 0, 120), 'type' => $type, 'question' => substr((string) ($block['question'] ?? 'Interactive calculator'), 0, 500), 'inputs' => array_values($inputs), 'outputs' => $outputs, 'options' => []];
+}
+
+/** Verification only ever requests URLs built from the configured public origin and stored slugs. */
+function blog_public_url_state(array $story, bool $verify = false): array
+{
+    $url = rtrim(app_origin(), '/') . '/stories/' . rawurlencode((string) ($story['slug'] ?? ''));
+    $published = ($story['status'] ?? '') === 'published' && !empty($story['slug']);
+    $cache = document_value('internal-link-verifications', []);
+    $record = $cache[$url] ?? [];
+    if (($record['storyUpdatedAt'] ?? '') !== (string) ($story['updatedAt'] ?? '')) $record = [];
+    if ($verify && $published) {
+        $context = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 5, 'follow_location' => 0, 'ignore_errors' => true, 'user_agent' => 'Nitross public link verifier']]);
+        $http_response_header = [];
+        $stream = @fopen($url, 'rb', false, $context);
+        if (is_resource($stream)) fclose($stream);
+        $code = 0;
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $http_response_header[0] ?? '', $match)) $code = (int) $match[1];
+        $record = ['verified' => $code === 200, 'httpStatus' => $code, 'checkedAt' => now_iso(), 'storyUpdatedAt' => (string) ($story['updatedAt'] ?? '')];
+        $cache[$url] = $record;
+        if (count($cache) > 2000) $cache = array_slice($cache, -2000, null, true);
+        Database::pdo()->prepare('INSERT INTO platform_documents (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at')->execute(['internal-link-verifications', json_encode($cache, JSON_UNESCAPED_SLASHES), now_iso()]);
+    }
+    $fresh = !empty($record['checkedAt']) && strtotime($record['checkedAt']) > time() - 86400;
+    return ['publicUrl' => $published ? $url : '', 'publicUrlVerification' => ['verified' => $published && $fresh && !empty($record['verified']), 'status' => !$published ? 'not_published' : (!$record ? 'not_checked' : (!$fresh ? 'stale' : (!empty($record['verified']) ? 'verified' : 'failed'))), 'httpStatus' => $record['httpStatus'] ?? null, 'checkedAt' => $record['checkedAt'] ?? null]];
+}
+
 function normalize_interactive_blocks(array $blocks): array
 {
     $normalized = [];
     foreach (array_slice($blocks, 0, 30) as $index => $block) {
         if (!is_array($block)) continue;
-        $type = in_array(($block['type'] ?? ''), ['poll', 'survey', 'quiz'], true) ? (string) $block['type'] : 'poll';
+        $type = in_array(($block['type'] ?? ''), ['poll', 'survey', 'quiz', 'calculator', 'dashboard'], true) ? (string) $block['type'] : 'poll';
+        if (in_array($type, ['calculator', 'dashboard'], true)) {
+            $normalized[] = normalize_calculator_block($block, $type);
+            continue;
+        }
         $options = array_values(array_filter(array_map(fn($item) => trim((string) $item), is_array($block['options'] ?? null) ? $block['options'] : [])));
         if (count($options) < 2) continue;
         $normalized[] = [
@@ -1460,18 +1546,20 @@ function mcp_blog_editor_schema(): array
             'color' => 'Visual tone: mint, blue, rose, or amber.',
             'imageUrl/featuredImageUrl' => 'Featured image URL, usually from upload_blog_image.',
             'inlineImages' => 'Array of {url, alt, caption}; appended to the article body.',
-            'interactiveBlocks' => 'Poll/survey/quiz array.',
+            'interactiveBlocks' => 'Poll/survey/quiz/calculator/dashboard array. Calculators use numeric inputs and arithmetic output formulas; no scripts.',
             'scheduledAt' => 'ISO date/time when status is scheduled.',
             'seo' => 'Detailed SEO object.',
         ],
         'seoFields' => array_keys(default_post_seo_payload()),
         'interactiveBlockShape' => [
-            'type' => 'poll | survey | quiz',
+            'type' => 'poll | survey | quiz | calculator | dashboard',
             'question' => 'Question text',
             'options' => ['Option one', 'Option two'],
             'multiple' => 'true for multi-answer surveys',
             'correctIndex' => 'zero-based correct option for quiz',
             'explanation' => 'quiz explanation',
+            'inputs' => [['key' => 'revenue', 'label' => 'Revenue', 'default' => 100, 'min' => 0, 'max' => 1000000, 'step' => 1]],
+            'outputs' => [['label' => 'After costs', 'formula' => 'revenue * 0.8', 'prefix' => '$', 'suffix' => '', 'decimals' => 2]],
         ],
     ];
 }
@@ -1526,6 +1614,8 @@ function mcp_blog_summary_schema(): array
         'topic' => ['type' => 'string'],
         'publication' => ['type' => 'string'],
         'premium' => ['type' => 'boolean'],
+        'publicUrl' => ['type' => 'string'],
+        'publicUrlVerification' => mcp_object_schema(['verified' => ['type' => 'boolean'], 'status' => ['type' => 'string'], 'httpStatus' => ['type' => ['integer', 'null']], 'checkedAt' => ['type' => ['string', 'null']]]),
         'updatedAt' => ['type' => 'string'],
     ], ['id', 'slug', 'title', 'status']);
 }
@@ -1578,12 +1668,14 @@ function mcp_story_schema(): array
         'contentHtml' => ['type' => 'string'],
         'interactiveBlocks' => mcp_array_schema(mcp_object_schema([
             'id' => ['type' => 'string'],
-            'type' => ['type' => 'string', 'enum' => ['poll', 'survey', 'quiz']],
+            'type' => ['type' => 'string', 'enum' => ['poll', 'survey', 'quiz', 'calculator', 'dashboard']],
             'question' => ['type' => 'string'],
             'options' => mcp_array_schema(['type' => 'string']),
             'multiple' => ['type' => 'boolean'],
             'correctIndex' => ['type' => ['integer', 'null']],
             'explanation' => ['type' => 'string'],
+            'inputs' => mcp_array_schema(mcp_object_schema(['key' => ['type' => 'string'], 'label' => ['type' => 'string'], 'default' => ['type' => 'number'], 'min' => ['type' => 'number'], 'max' => ['type' => 'number'], 'step' => ['type' => 'number']])),
+            'outputs' => mcp_array_schema(mcp_object_schema(['label' => ['type' => 'string'], 'formula' => ['type' => 'string'], 'prefix' => ['type' => 'string'], 'suffix' => ['type' => 'string'], 'decimals' => ['type' => 'integer']])),
         ])),
         'seo' => mcp_object_schema([
             'focusKeyphrase' => ['type' => 'string'],
@@ -1663,7 +1755,7 @@ function mcp_tool_definitions(): array
             'imageUrl' => ['type' => 'string'],
             'featuredImageUrl' => ['type' => 'string'],
             'inlineImages' => ['type' => 'array', 'items' => ['type' => 'object']],
-            'interactiveBlocks' => ['type' => 'array', 'items' => ['type' => 'object']],
+            'interactiveBlocks' => mcp_story_schema()['properties']['interactiveBlocks'],
             'status' => ['type' => 'string', 'enum' => ['draft', 'review', 'approved', 'scheduled', 'published']],
             'scheduledAt' => ['type' => 'string'],
             'seo' => ['type' => 'object'],
@@ -1696,6 +1788,12 @@ function mcp_tool_definitions(): array
             'outputSchema' => $outputSchemas['list_blogs'],
         ],
         [
+            'name' => 'find_internal_links',
+            'description' => 'Discover published articles by title/topic/tag query. Returns publicUrl and tracked publicUrlVerification (HTTP status, checkedAt, verified). Set verify=true to check up to 5 URLs without redirects. Only insert verified URLs into contentHtml anchors; verification expires after 24 hours or an article edit. No network check is implied by publication status.',
+            'inputSchema' => mcp_object_schema(['query' => ['type' => 'string'], 'verify' => ['type' => 'boolean'], 'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 5]]),
+            'outputSchema' => mcp_object_schema(['stories' => mcp_array_schema(mcp_blog_summary_schema())], ['stories']),
+        ],
+        [
             'name' => 'upload_blog_image',
             'description' => 'Store an image from a URL or base64 payload and return a URL for featuredImageUrl or inlineImages.',
             'inputSchema' => [
@@ -1711,7 +1809,7 @@ function mcp_tool_definitions(): array
         ],
         [
             'name' => 'create_or_update_blog',
-            'description' => 'Create or update a blog article, including featured image URL, inline images, category, tags, SEO metadata, paywall, polls, surveys, quizzes, draft/review/published/scheduled status.',
+            'description' => 'Create or update a blog article, including featured image URL, inline images, category, tags, SEO metadata, paywall, polls, surveys, quizzes, live calculators and dashboards, draft/review/published/scheduled status.',
             'inputSchema' => $storyInput,
             'outputSchema' => $outputSchemas['create_or_update_blog'],
         ],
@@ -1766,11 +1864,17 @@ function mcp_call_tool(string $name, array $arguments): array
     if ($name === 'get_blog_editor_schema') return mcp_tool_result(mcp_blog_editor_schema());
     if ($name === 'list_categories') return mcp_tool_result(['categories' => public_categories()]);
     if ($name === 'list_publications') return mcp_tool_result(['publications' => current_publication_rows()]);
+    if ($name === 'find_internal_links') {
+        $query = strtolower(trim((string) ($arguments['query'] ?? '')));
+        $stories = array_filter(document_value('stories', []), fn($story) => is_array($story) && ($story['status'] ?? '') === 'published' && ($query === '' || str_contains(strtolower(implode(' ', [$story['title'] ?? '', $story['slug'] ?? '', $story['topic'] ?? '', implode(' ', $story['tags'] ?? [])])), $query)));
+        $stories = array_slice(array_values($stories), 0, max(1, min(5, (int) ($arguments['limit'] ?? 5))));
+        return mcp_tool_result(['stories' => array_map(fn($story) => array_merge(array_intersect_key($story, array_flip(['id', 'slug', 'title', 'status', 'topic', 'updatedAt'])), blog_public_url_state($story, !empty($arguments['verify']))), $stories)]);
+    }
     if ($name === 'list_blogs') {
         $status = trim((string) ($arguments['status'] ?? ''));
         $limit = max(1, min(100, (int) ($arguments['limit'] ?? 30)));
         $stories = array_values(array_filter(document_value('stories', []), fn($story) => is_array($story) && ($status === '' || ($story['status'] ?? '') === $status)));
-        $stories = array_slice(array_map(fn($story) => [
+        $stories = array_slice(array_map(fn($story) => array_merge(blog_public_url_state($story), [
             'id' => $story['id'] ?? '',
             'slug' => $story['slug'] ?? '',
             'title' => $story['title'] ?? '',
@@ -1779,7 +1883,7 @@ function mcp_call_tool(string $name, array $arguments): array
             'publication' => $story['publication'] ?? '',
             'premium' => (bool) ($story['premium'] ?? false),
             'updatedAt' => $story['updatedAt'] ?? '',
-        ], $stories), 0, $limit);
+        ]), $stories), 0, $limit);
         return mcp_tool_result(['stories' => $stories]);
     }
     if ($name === 'upload_blog_image') return mcp_tool_result(['asset' => store_mcp_image_asset($arguments, $session['user']['id'])]);
@@ -1797,7 +1901,7 @@ function mcp_handle_request(array $request): ?array
                 'protocolVersion' => mcp_protocol_version($request),
                 'capabilities' => ['tools' => ['listChanged' => false], 'resources' => ['listChanged' => false]],
                 'serverInfo' => ['name' => configured_site_name() . ' MCP', 'title' => configured_site_name() . ' Publishing and Business Network MCP', 'version' => mcp_version()],
-                'instructions' => 'Founder and company profiles are separate from article authors. Use get_company_profile_schema or get_founder_profile_schema, check existing records with list_company_profiles or list_founder_profiles, upload logos/headshots with upload_profile_image, then call create_or_update_company_profile or create_or_update_founder_profile. Use link_founder_to_company to add a relationship without replacing other links.',
+                'instructions' => 'Articles support live calculators and dashboards: get_blog_editor_schema describes numeric inputs and arithmetic output formulas. Use find_internal_links with verify=true before inserting publicUrl into contentHtml links, and inspect publicUrlVerification. Founder and company profiles are separate from article authors. Use get_company_profile_schema or get_founder_profile_schema, check existing records with list_company_profiles or list_founder_profiles, upload logos/headshots with upload_profile_image, then call create_or_update_company_profile or create_or_update_founder_profile. Use link_founder_to_company to add a relationship without replacing other links.',
             ],
             'ping' => new stdClass(),
             'tools/list' => ['tools' => array_merge(mcp_tool_definitions(), business_mcp_tool_definitions())],

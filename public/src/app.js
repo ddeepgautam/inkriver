@@ -1010,6 +1010,8 @@ async function loadDraftNotes(slug = state.blogForm.slug) {
 }
 
 function saveBlogFromForm(status = "published") {
+  const invalidInteractiveField = document.querySelector("[data-interactive-field]:invalid");
+  if (invalidInteractiveField) { invalidInteractiveField.reportValidity(); return; }
   const title = state.blogForm.title.trim();
   if (!title) {
     state.blogMessage = "Blog title is required.";
@@ -1096,6 +1098,8 @@ function deleteBlog(blogId) {
 }
 
 async function saveWriterStory(status) {
+  const invalidInteractiveField = document.querySelector("[data-interactive-field]:invalid");
+  if (invalidInteractiveField) { invalidInteractiveField.reportValidity(); return; }
   if (!state.user || !["writer", "admin"].includes(state.user.role)) {
     state.draftMessage = "A writer or administrator account is required to publish.";
     render();
@@ -5035,7 +5039,7 @@ function storyPageTemplate(story) {
         <div class="article-progress-track"><span id="articleProgressBar" style="width:${history?.progress || 0}%"></span></div>
         ${readerToolbarTemplate(story, history)}
         ${translationStatusTemplate(story)}
-        <details class="reader-toc"><summary>${icon("filter", 14)}Table of contents</summary><nav><a href="#article-start">Introduction</a><a href="#article-body">Article</a>${story.interactiveBlocks?.length ? `<a href="#article-interactive">Reader questions</a>` : ""}<a href="#comments">Discussion</a></nav></details>
+        <details class="reader-toc"><summary>${icon("filter", 14)}Table of contents</summary><nav><a href="#article-start">Introduction</a><a href="#article-body">Article</a>${story.interactiveBlocks?.length ? `<a href="#article-interactive">Interactive tools and questions</a>` : ""}<a href="#comments">Discussion</a></nav></details>
         <button class="back-link" data-route="/">Back to feed</button>
         <button class="article-kicker" id="article-start" data-route="${escapeHtml(topicRoute(story.topic))}">${escapeHtml(story.topic)}</button>
         <h1>${escapeHtml(displayStory.title)}</h1>
@@ -5152,7 +5156,75 @@ function interactiveBlocksTemplate(story) {
   `;
 }
 
+// Parse a small arithmetic grammar; never evaluate author-provided JavaScript.
+function calculateArticleFormula(formula, values) {
+  const tokens = String(formula).match(/[a-zA-Z_][a-zA-Z0-9_]*|(?:\d+(?:\.\d*)?|\.\d+)|[()+*/-]|\S/g) || [];
+  if (tokens.length > 500) throw new Error("Formula too long");
+  let index = 0;
+  function atom() {
+    const token = tokens[index++];
+    if (token === "+") return atom();
+    if (token === "-") return -atom();
+    if (token === "(") {
+      const result = expression();
+      if (tokens[index++] !== ")") throw new Error("Missing parenthesis");
+      return result;
+    }
+    if (Object.hasOwn(values, token)) return values[token];
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(token || "")) throw new Error("Invalid formula");
+    return Number(token);
+  }
+  function product() {
+    let value = atom();
+    while (["*", "/"].includes(tokens[index])) {
+      const operator = tokens[index++];
+      const right = atom();
+      value = operator === "*" ? value * right : value / right;
+    }
+    return value;
+  }
+  function expression() {
+    let value = product();
+    while (["+", "-"].includes(tokens[index])) {
+      const operator = tokens[index++];
+      const right = product();
+      value = operator === "+" ? value + right : value - right;
+    }
+    return value;
+  }
+  const value = expression();
+  if (index !== tokens.length || !Number.isFinite(value)) throw new Error("Result unavailable");
+  return value;
+}
+
+function updateArticleCalculator(card, block) {
+  const values = Object.create(null);
+  let valid = true;
+  card.querySelectorAll("[data-calculator-input]").forEach((input) => {
+    if (input.value.trim() === "" || !input.checkValidity()) valid = false;
+    values[input.dataset.calculatorInput] = Number(input.value);
+  });
+  card.querySelectorAll("[data-calculator-output]").forEach((output, index) => {
+    const config = block.outputs[index];
+    try {
+      if (!valid) throw new Error("Enter valid inputs");
+      const value = calculateArticleFormula(config.formula, values);
+      output.textContent = `${config.prefix || ""}${value.toLocaleString(undefined, {minimumFractionDigits: config.decimals ?? 2, maximumFractionDigits: config.decimals ?? 2})}${config.suffix || ""}`;
+    } catch { output.textContent = "Enter valid inputs for a finite result"; }
+  });
+}
+
+function articleCalculatorTemplate(story, block) {
+  return `<section class="interactive-card article-calculator" data-calculator-story="${escapeHtml(story.slug)}" data-calculator-block="${escapeHtml(block.id)}">
+    <div class="interactive-card-heading"><span>${block.type === "dashboard" ? "Interactive dashboard" : "Calculator"}</span><small>Adjust inputs to explore</small></div>
+    <h2>${escapeHtml(block.question)}</h2>
+    <div class="calculator-inputs">${(block.inputs || []).map((input) => `<label><span>${escapeHtml(input.label)}</span><input type="number" data-calculator-input="${escapeHtml(input.key)}" value="${Number(input.default)}" min="${Number(input.min)}" max="${Number(input.max)}" step="${Number(input.step)}" /></label>`).join("")}</div>
+    <div class="calculator-results" aria-live="polite">${(block.outputs || []).map((output) => `<div><span>${escapeHtml(output.label)}</span><output data-calculator-output></output></div>`).join("")}</div>
+  </section>`;
+}
+
 function interactiveBlockTemplate(story, block) {
+  if (["calculator", "dashboard"].includes(block.type)) return articleCalculatorTemplate(story, block);
   const responseKey = `${story.slug}:${block.id}`;
   const response = state.pollResponses[responseKey];
   const votes = block.options.map((_, index) => 18 + ((story.slug.length * (index + 3) + block.id.length) % 37) + (response?.selected?.includes(index) ? 1 : 0));
@@ -7270,10 +7342,12 @@ function interactiveEditorTemplate() {
         <div class="interactive-add-actions">
           <button class="secondary-button" data-add-interactive="poll">${icon("chart", 15)}Add poll</button>
           <button class="secondary-button" data-add-interactive="survey">${icon("comment", 15)}Add survey</button>
+          <button class="secondary-button" data-add-interactive="calculator">${icon("chart", 15)}Add calculator</button>
+          <button class="secondary-button" data-add-interactive="dashboard">${icon("chart", 15)}Add dashboard</button>
           <button class="secondary-button" data-add-interactive="quiz">${icon("check", 15)}Add quiz</button>
         </div>
       </div>
-      <p class="settings-note">Polls, surveys, and quizzes appear after the article body and store each reader's response.</p>
+      <p class="settings-note">Polls, surveys, quizzes, calculators, and dashboards appear after the article body. Calculators update locally as readers adjust numeric inputs.</p>
       <div class="interactive-editor-list">
         ${state.blogForm.interactiveBlocks.length ? state.blogForm.interactiveBlocks.map((block, index) => `
           <article class="interactive-editor-card ${escapeHtml(block.type)}">
@@ -7283,12 +7357,12 @@ function interactiveEditorTemplate() {
             </header>
             <div class="interactive-editor-fields">
               <label class="wide-field"><span>Question</span><input data-interactive-field="${index}:question" value="${escapeHtml(block.question)}" /></label>
-              <label class="wide-field"><span>Options, one per line</span><textarea data-interactive-field="${index}:options">${escapeHtml(block.options.join("\n"))}</textarea></label>
+              ${["calculator", "dashboard"].includes(block.type) ? `<label class="wide-field"><span>Numeric inputs (JSON: key, label, default, min, max, step)</span><textarea data-interactive-field="${index}:inputs">${escapeHtml(JSON.stringify(block.inputs, null, 2))}</textarea></label><label class="wide-field"><span>Results (JSON: label, formula, prefix, suffix, decimals). Formulas support input keys, numbers, + - * / and parentheses.</span><textarea data-interactive-field="${index}:outputs">${escapeHtml(JSON.stringify(block.outputs, null, 2))}</textarea></label>` : `<label class="wide-field"><span>Options, one per line</span><textarea data-interactive-field="${index}:options">${escapeHtml((block.options || []).join("\n"))}</textarea></label>`}
               ${block.type === "quiz" ? `<label><span>Correct option</span><select data-interactive-field="${index}:correctIndex">${block.options.map((option, optionIndex) => `<option value="${optionIndex}" ${block.correctIndex === optionIndex ? "selected" : ""}>${optionIndex + 1}. ${escapeHtml(option)}</option>`).join("")}</select></label><label><span>Answer explanation</span><textarea data-interactive-field="${index}:explanation">${escapeHtml(block.explanation || "")}</textarea></label>` : ""}
               ${block.type === "survey" ? `<label class="checkbox-field interactive-check"><input type="checkbox" data-interactive-field="${index}:multiple" ${block.multiple ? "checked" : ""} /><span>Allow multiple answers</span></label>` : ""}
             </div>
           </article>
-        `).join("") : `<div class="empty-state">No interactive blocks yet. Add a poll, survey, or quiz to invite reader participation.</div>`}
+        `).join("") : `<div class="empty-state">No interactive blocks yet. Add a poll, survey, quiz, calculator, or dashboard to invite reader participation.</div>`}
       </div>
     </section>
   `;
@@ -8590,12 +8664,27 @@ function bindInputs() {
   document.getElementById("draftNoteBody")?.addEventListener("input", (event) => {
     state.draftNoteBody = event.target.value;
   });
+  document.querySelectorAll("[data-calculator-block]").forEach((card) => {
+    const story = state.stories.find((item) => item.slug === card.dataset.calculatorStory);
+    const block = story?.interactiveBlocks?.find((item) => item.id === card.dataset.calculatorBlock);
+    if (!block) return;
+    card.addEventListener("input", () => updateArticleCalculator(card, block));
+    updateArticleCalculator(card, block);
+  });
   document.querySelectorAll("[data-interactive-field]").forEach((field) => {
     const update = (event) => {
       const [indexText, key] = event.target.dataset.interactiveField.split(":");
       const block = state.blogForm.interactiveBlocks[Number(indexText)];
       if (!block) return;
-      if (key === "options") block.options = event.target.value.split("\n").map((option) => option.trim()).filter(Boolean);
+      if (["inputs", "outputs"].includes(key)) {
+        try {
+          const value = JSON.parse(event.target.value);
+          if (!Array.isArray(value)) throw new Error("Expected array");
+          block[key] = value;
+          event.target.setCustomValidity("");
+        } catch { event.target.setCustomValidity("Enter a valid JSON array before saving."); event.target.reportValidity(); }
+      }
+      else if (key === "options") block.options = event.target.value.split("\n").map((option) => option.trim()).filter(Boolean);
       else if (key === "correctIndex") block.correctIndex = Number(event.target.value);
       else if (key === "multiple") block.multiple = event.target.checked;
       else block[key] = event.target.value;
@@ -10227,6 +10316,11 @@ document.addEventListener("click", async (event) => {
       type: addInteractive,
       question: addInteractive === "quiz" ? "What did readers learn from this article?" : "Ask your readers a question",
       options,
+      ...(["calculator", "dashboard"].includes(addInteractive) ? {
+        question: "Explore your revenue after costs",
+        inputs: [{key: "revenue", label: "Revenue", default: 1000, min: 0, max: 1000000000, step: 1}, {key: "costs", label: "Costs", default: 200, min: 0, max: 1000000000, step: 1}],
+        outputs: [{label: "Profit", formula: "revenue - costs", prefix: "", suffix: "", decimals: 2}],
+      } : {}),
       multiple: addInteractive === "survey",
       correctIndex: 0,
       explanation: addInteractive === "quiz" ? "Explain why the answer is correct." : "",

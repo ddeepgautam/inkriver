@@ -32,7 +32,7 @@ Completed:
 - Dedicated Pricing & Plans administration with monthly and annual offers per tier, versioned server-authoritative prices, searchable feature selection, capability quotas/scopes, and entitlement enforcement across reader, community, business, resource, creator, and support features. The public pricing journey includes savings-aware billing toggles, value storytelling, a complete plan comparison, payment reassurance, and membership FAQs.
 - Editorial discovery uses 20-story homepage pagination, while the admin blog manager uses 20-entry pagination with title, slug, author, topic, and status search.
 - Story likes are unique per signed-in user and work as a reversible like/unlike toggle backed by the database.
-- The writer studio includes the rich editor, featured images, post SEO, interactive polls/surveys/quizzes, and safe post settings without staff-only approval, scheduling, or publishing controls.
+- The writer studio includes the rich editor, featured images, post SEO, interactive polls/surveys/quizzes/calculators/dashboards, and safe post settings without staff-only approval, scheduling, or publishing controls.
 - Unknown routes render a dedicated creative 404 page, and the configured Site SEO title is used as the platform name in the application shell and generated web manifest.
 
 Remaining production services to connect with live provider credentials:
@@ -193,7 +193,31 @@ Business Network tools:
 
 Every MCP tool declares both `inputSchema` and `outputSchema`. Tool responses include `structuredContent` matching the declared output schema so ChatGPT and Claude can reason about returned story ids, slugs, media URLs, publication/category options, and publishing status in follow-up calls.
 
-`create_or_update_blog` supports title, slug, excerpt/dek, `contentHtml`, author/byline, publication, category/topic, tags, read time, visual tone, featured image URL, inline images, member-only paywall (`premium` or `memberOnly`), ads/earning toggles, detailed `seo`, and `interactiveBlocks` for polls, surveys, and quizzes. Set `status` to `draft`, `review`, `approved`, `scheduled`, or `published`; include `scheduledAt` for scheduled posts.
+`create_or_update_blog` supports title, slug, excerpt/dek, `contentHtml`, author/byline, publication, category/topic, tags, read time, visual tone, featured image URL, inline images, member-only paywall (`premium` or `memberOnly`), ads/earning toggles, detailed `seo`, and `interactiveBlocks` for polls, surveys, quizzes, live calculators, and metric dashboards. Set `status` to `draft`, `review`, `approved`, `scheduled`, or `published`; include `scheduledAt` for scheduled posts.
+
+Calculator and dashboard blocks use declarative numeric inputs and arithmetic result formulas. They render after the article body, recalculate locally without sign-in, and never run custom JavaScript or embedded scripts. The writer studio includes add/edit controls; inputs and outputs are edited as JSON arrays. Dashboards show multiple computed metrics from the same inputs.
+
+```json
+{
+  "type": "calculator",
+  "question": "Estimate monthly profit",
+  "inputs": [
+    {"key": "revenue", "label": "Revenue", "default": 10000, "min": 0, "max": 1000000000, "step": 1},
+    {"key": "costs", "label": "Costs", "default": 6000, "min": 0, "max": 1000000000, "step": 1}
+  ],
+  "outputs": [
+    {"label": "Profit", "formula": "revenue - costs", "prefix": "₹", "decimals": 2},
+    {"label": "Margin", "formula": "(revenue - costs) / revenue * 100", "suffix": "%", "decimals": 1}
+  ]
+}
+```
+
+Use `type: "dashboard"` for a metric dashboard. Blocks support up to 20 inputs and 20 outputs. Input keys must be unique identifiers beginning with a letter. Formulas support input keys, decimal numbers, parentheses, unary signs, and `+ - * /`; malformed formulas and unknown keys are rejected. Invalid inputs or non-finite results (such as division by zero) display an input guidance message.
+
+For internal links, call `find_internal_links` with `{"query":"finance","verify":true,"limit":5}`. It searches published article titles, slugs, topics, and tags, builds each `publicUrl` from `APP_ORIGIN`, and checks its HTTP response without following redirects. Results include `publicUrlVerification` with `verified`, `status`, `httpStatus`, and `checkedAt`. Insert a returned URL directly into a sanitized `contentHtml` anchor only when `verified` is true. Verification is recorded in the database and reused in `list_blogs`; it expires after 24 hours or a story edit. Publication alone does not imply HTTP verification. Without `verify:true`, discovery only reads existing verification records. Failed requests remain unverified and can be retried. Requests are limited to five stored article URLs per call and five seconds per URL; callers cannot supply arbitrary destinations. Configure `APP_ORIGIN` as the reader-facing public site, which may differ from `MCP_ORIGIN`.
+
+Regression checks: `php tests/smoke.php`, `php tests/interactive-links.php`, `node tests/calculator.mjs`, `npm run check`, and `npm run build`. The link tests start a temporary local HTTP fixture and do not contact the public site.
+
 
 Example MCP `tools/call` payload:
 

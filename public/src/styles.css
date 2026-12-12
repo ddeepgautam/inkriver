@@ -10375,3 +10375,8 @@ button:disabled {
     transition: none;
   }
 }
+
+.calculator-inputs, .calculator-results { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-top: 20px; }
+.calculator-inputs label, .calculator-results > div { display: grid; gap: 8px; }
+.calculator-inputs input { width: 100%; box-sizing: border-box; padding: 12px; border: 1px solid var(--border, #ccc); border-radius: 8px; color: inherit; background: transparent; }
+.calculator-results output { font-size: 1.4rem; font-weight: 700; overflow-wrap: anywhere; }
