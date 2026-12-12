@@ -77,7 +77,7 @@ function mcp_origin(): string
 
 function mcp_version(): string
 {
-    return '1.5.0';
+    return '1.6.0';
 }
 
 function request_host(): string

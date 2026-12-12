@@ -5,6 +5,7 @@ require_once __DIR__ . '/Auth.php';
 require_once __DIR__ . '/Entitlements.php';
 require_once __DIR__ . '/BusinessNetwork.php';
 require_once __DIR__ . '/Resources.php';
+require_once __DIR__ . '/McpImages.php';
 
 const PUBLIC_DOCUMENTS = ['stories', 'categories', 'plans', 'site-seo-public'];
 const ADMIN_DOCUMENTS = ['stories', 'categories', 'plans', 'site-seo', 'creator-tools', 'operations', 'platform-settings'];
@@ -1544,7 +1545,7 @@ function mcp_blog_editor_schema(): array
             'ads' => 'Boolean ad display toggle.',
             'earning' => 'Boolean writer earning toggle.',
             'color' => 'Visual tone: mint, blue, rose, or amber.',
-            'imageUrl/featuredImageUrl' => 'Featured image URL, usually from upload_blog_image.',
+            'imageUrl/featuredImageUrl' => 'Use upload_blog_image asset.publicUrl here and in seo.socialImage. Internal file references are not hosted image URLs.',
             'inlineImages' => 'Array of {url, alt, caption}; appended to the article body.',
             'interactiveBlocks' => 'Poll/survey/quiz/calculator/dashboard array. Calculators use numeric inputs and arithmetic output formulas; no scripts.',
             'scheduledAt' => 'ISO date/time when status is scheduled.',
@@ -1625,6 +1626,8 @@ function mcp_media_asset_schema(): array
     return mcp_object_schema([
         'id' => ['type' => 'string'],
         'originalName' => ['type' => 'string'],
+        'publicUrl' => ['type' => 'string', 'description' => 'Absolute public website URL; use for featuredImageUrl and seo.socialImage.'],
+        'processing' => mcp_object_schema(['preset' => ['type' => 'string'], 'quality' => ['type' => 'integer'], 'targetBytes' => ['type' => 'integer'], 'withinTarget' => ['type' => 'boolean']]),
         'url' => ['type' => 'string'],
         'mimeType' => ['type' => 'string'],
         'sizeBytes' => ['type' => 'integer'],
@@ -1795,17 +1798,20 @@ function mcp_tool_definitions(): array
         ],
         [
             'name' => 'upload_blog_image',
-            'description' => 'Store an image from a URL or base64 payload and return a URL for featuredImageUrl or inlineImages.',
+            'description' => 'Upload actual image bytes using raw dataBase64, a standard image data URL, a public HTTPS sourceUrl, or a host-provided file attachment. Compatible ChatGPT hosts supply file.download_url via openai/fileParams; never invent download URLs from file IDs, sandbox paths or opaque application/vnd.openai.code-mode-image references. Featured images default to 1600x900 center-cropped WebP/JPEG targeting under 500 KB; set purpose=original for inline images. Returns asset metadata and asset.publicUrl to assign to BOTH featuredImageUrl and seo.socialImage before creating an article with status=review.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
-                    'sourceUrl' => ['type' => 'string'],
-                    'dataBase64' => ['type' => 'string'],
-                    'filename' => ['type' => 'string'],
-                    'altText' => ['type' => 'string'],
+                    'sourceUrl' => ['type' => 'string', 'description' => 'Public HTTPS URL returning actual image bytes. Private networks, credentials and redirects are blocked.'],
+                    'dataBase64' => ['type' => 'string', 'description' => 'Actual JPEG, PNG, WebP or GIF bytes encoded as raw Base64 or data:image/{jpeg,png,webp,gif};base64,... . Opaque image references are not bytes.'],
+                    'file' => mcp_image_file_schema(),
+                    'purpose' => ['type' => 'string', 'enum' => ['featured', 'original'], 'default' => 'featured', 'description' => 'featured: convert, crop and resize to 1600x900. original: preserve validated input bytes for inline media.'],
+                    'filename' => ['type' => 'string', 'description' => 'Optional original filename; never used as a server path.'],
+                    'altText' => ['type' => 'string', 'description' => 'Accessible image description, up to 500 characters.'],
                 ],
             ],
             'outputSchema' => $outputSchemas['upload_blog_image'],
+            '_meta' => ['openai/fileParams' => ['file']],
         ],
         [
             'name' => 'create_or_update_blog',
@@ -1814,46 +1820,6 @@ function mcp_tool_definitions(): array
             'outputSchema' => $outputSchemas['create_or_update_blog'],
         ],
     ];
-}
-
-function store_mcp_image_asset(array $arguments, string $userId): array
-{
-    $sourceUrl = trim((string) ($arguments['sourceUrl'] ?? ''));
-    $dataBase64 = trim((string) ($arguments['dataBase64'] ?? ''));
-    if ($sourceUrl === '' && $dataBase64 === '') throw new RuntimeException('Provide sourceUrl or dataBase64.');
-    if ($sourceUrl !== '') {
-        if (!preg_match('#^https?://#i', $sourceUrl)) throw new RuntimeException('Image URL must start with http or https.');
-        $context = stream_context_create(['http' => ['timeout' => 20, 'follow_location' => 1, 'user_agent' => 'InkRiver MCP']]);
-        $bytes = @file_get_contents($sourceUrl, false, $context, 0, 8 * 1024 * 1024 + 1);
-        $filename = basename(parse_url($sourceUrl, PHP_URL_PATH) ?: 'remote-image');
-    } else {
-        if (str_contains($dataBase64, ',')) $dataBase64 = substr($dataBase64, strpos($dataBase64, ',') + 1);
-        $bytes = base64_decode($dataBase64, true);
-        $filename = (string) ($arguments['filename'] ?? 'mcp-image');
-    }
-    if (!is_string($bytes) || $bytes === '') throw new RuntimeException('Could not read image bytes.');
-    if (strlen($bytes) > 8 * 1024 * 1024) throw new RuntimeException('Images must be 8 MB or smaller.');
-    $info = @getimagesizefromstring($bytes);
-    if (!$info) throw new RuntimeException('Only valid image files can be uploaded.');
-    if (!image_dimensions_are_safe($info)) throw new RuntimeException('The image dimensions are too large to process safely.');
-    $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif'];
-    $mime = $info['mime'] ?? '';
-    if (!isset($allowed[$mime])) throw new RuntimeException('Use JPG, PNG, WebP, or GIF.');
-    $relativeDir = 'uploads/' . gmdate('Y/m');
-    $absoluteDir = public_path($relativeDir);
-    if (!is_dir($absoluteDir)) mkdir($absoluteDir, 0775, true);
-    $storedName = uuid_value('media-') . '.' . $allowed[$mime];
-    $target = $absoluteDir . '/' . $storedName;
-    if (file_put_contents($target, $bytes, LOCK_EX) === false) throw new RuntimeException('Could not save the image.');
-    $url = '/' . $relativeDir . '/' . $storedName;
-    $id = uuid_value('MED-');
-    Database::pdo()->prepare('INSERT INTO media_assets (id, uploader_user_id, original_name, stored_name, url, mime_type, size_bytes, width, height, alt_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        ->execute([$id, $userId, substr((string) ($arguments['filename'] ?? $filename), 0, 240), $storedName, $url, $mime, strlen($bytes), (int) $info[0], (int) $info[1], substr((string) ($arguments['altText'] ?? ''), 0, 500), now_iso()]);
-    $stmt = Database::pdo()->prepare('SELECT * FROM media_assets WHERE id = ?');
-    $stmt->execute([$id]);
-    enqueue_background_job('media.variants', ['mediaAssetId' => $id]);
-    audit_log($userId, 'mcp.media_upload', 'media_asset', $id);
-    return public_media_asset($stmt->fetch());
 }
 
 function mcp_call_tool(string $name, array $arguments): array
@@ -1901,7 +1867,7 @@ function mcp_handle_request(array $request): ?array
                 'protocolVersion' => mcp_protocol_version($request),
                 'capabilities' => ['tools' => ['listChanged' => false], 'resources' => ['listChanged' => false]],
                 'serverInfo' => ['name' => configured_site_name() . ' MCP', 'title' => configured_site_name() . ' Publishing and Business Network MCP', 'version' => mcp_version()],
-                'instructions' => 'Articles support live calculators and dashboards: get_blog_editor_schema describes numeric inputs and arithmetic output formulas. Use find_internal_links with verify=true before inserting publicUrl into contentHtml links, and inspect publicUrlVerification. Founder and company profiles are separate from article authors. Use get_company_profile_schema or get_founder_profile_schema, check existing records with list_company_profiles or list_founder_profiles, upload logos/headshots with upload_profile_image, then call create_or_update_company_profile or create_or_update_founder_profile. Use link_founder_to_company to add a relationship without replacing other links.',
+                'instructions' => 'For article images call upload_blog_image with a host-provided file attachment, real Base64 image bytes/data URL, or public HTTPS sourceUrl. Opaque code-mode-image references and sandbox paths are not downloadable images. Assign asset.publicUrl to featuredImageUrl and seo.socialImage, then submit status=review. Articles support live calculators and dashboards: get_blog_editor_schema describes numeric inputs and arithmetic output formulas. Use find_internal_links with verify=true before inserting publicUrl into contentHtml links, and inspect publicUrlVerification. Founder and company profiles are separate from article authors. Use get_company_profile_schema or get_founder_profile_schema, check existing records with list_company_profiles or list_founder_profiles, upload logos/headshots with upload_profile_image, then call create_or_update_company_profile or create_or_update_founder_profile. Use link_founder_to_company to add a relationship without replacing other links.',
             ],
             'ping' => new stdClass(),
             'tools/list' => ['tools' => array_merge(mcp_tool_definitions(), business_mcp_tool_definitions())],
@@ -1921,6 +1887,11 @@ function mcp_handle_request(array $request): ?array
             default => throw new RuntimeException('Unsupported MCP method: ' . $method),
         };
         return $id === null ? null : ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result];
+    } catch (McpImageUploadException $error) {
+        return $id === null ? null : ['jsonrpc' => '2.0', 'id' => $id, 'result' => [
+            'isError' => true,
+            'content' => [['type' => 'text', 'text' => json_encode(['error' => ['code' => $error->errorCode, 'message' => $error->getMessage()]], JSON_UNESCAPED_SLASHES)]],
+        ]];
     } catch (Throwable $error) {
         return $id === null ? null : ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => -32000, 'message' => $error->getMessage()]];
     }

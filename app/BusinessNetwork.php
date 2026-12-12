@@ -985,7 +985,7 @@ function business_mcp_call_tool(string $name, array $arguments, array $session):
         $profileType = (string) ($arguments['profileType'] ?? 'company');
         if (!in_array($profileType, ['company', 'founder'], true)) throw new RuntimeException('profileType must be company or founder.');
         return [
-            'asset' => store_mcp_image_asset($arguments, $session['user']['id']),
+            'asset' => store_mcp_image_asset($arguments, $session['user']['id'], false),
             'assignToField' => $profileType === 'company' ? 'logo_url' : 'image_url',
             'profileType' => $profileType,
         ];

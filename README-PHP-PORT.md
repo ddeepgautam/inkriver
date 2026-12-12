@@ -175,7 +175,7 @@ Publishing tools:
 - `list_categories` - returns available blog categories/topics.
 - `list_publications` - returns available publications.
 - `list_blogs` - returns existing story ids/slugs/statuses for updates.
-- `upload_blog_image` - accepts `sourceUrl` or `dataBase64`, stores the image, and returns a URL.
+- `upload_blog_image` - accepts raw Base64/image data URLs, a public HTTPS `sourceUrl`, or a compatible host-provided `file` attachment; processes featured images and returns metadata plus the hosted public URL. See [MCP image uploads](docs/mcp-image-uploads.md) for the ChatGPT file bridge, limits, errors, and editorial workflow.
 - `create_or_update_blog` - fills the blog editor fields and saves, schedules, or publishes the story.
 
 Business Network tools:
